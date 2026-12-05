@@ -38,6 +38,12 @@ Design notes (read before touching this file):
   distributes the per-interval-delta-to-cumulative-sum conversion to every
   DE key from that single response, rather than re-fetching the same day
   once per counter.
+* BUGFIX (see ``_build_day_statistics``): the ``time`` values in
+  getSystemPowerOnCurrentDayBatch are NOT genuine UTC Unix timestamps,
+  despite looking like epoch milliseconds and despite this module
+  previously assuming so. They are empirically a naive wall-clock reading
+  mislabeled as epoch - see the corrected function's docstring for the
+  evidence and the fix.
 """
 from __future__ import annotations
 
@@ -46,6 +52,7 @@ import logging
 import re
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from homeassistant.components.recorder.models import (
     StatisticData,
@@ -73,6 +80,31 @@ _LOGGER = logging.getLogger(__name__)
 # letters/digits/underscore after the domain colon (see module docstring).
 _INVALID_STATISTIC_ID_CHARS = re.compile(r"[^a-z0-9_]+")
 _REPEATED_UNDERSCORES = re.compile(r"_+")
+
+# BUGFIX / empirical finding: getSystemPowerOnCurrentDayBatch's ``time``
+# values look like epoch milliseconds but are NOT genuine UTC instants (see
+# ``_build_day_statistics`` for how this was diagnosed). They match a naive
+# wall-clock reading in US Mountain Time (America/Denver: UTC-7 standard /
+# UTC-6 daylight), consistent with the portal backend stamping data in its
+# own server-local time without ever attaching a timezone. Decoding the raw
+# value as a naive America/Denver timestamp (rather than as UTC) recovers
+# the correct absolute instant, including the correct seasonal DST offset.
+_PORTAL_NAIVE_TZ = ZoneInfo("America/Denver")
+
+
+def _portal_instant(ts_millis: float) -> datetime:
+    """Convert one getSystemPowerOnCurrentDayBatch ``time`` value to a true UTC instant.
+
+    See the BUGFIX note above ``_PORTAL_NAIVE_TZ`` and ``_build_day_statistics``'s
+    docstring for the evidence behind this. ``ts_millis`` is first read as
+    plain naive wall-clock digits (NOT as a UTC epoch - that was the bug),
+    then localized to the portal's actual naive timezone and converted to a
+    real UTC-aware instant, so that HA renders the resulting statistic at
+    the hour the energy was actually produced, year-round, DST included.
+    """
+    naive = datetime.utcfromtimestamp(ts_millis / 1000)
+    localized = naive.replace(tzinfo=_PORTAL_NAIVE_TZ)
+    return localized.astimezone(UTC)
 
 
 def _sanitize_entry_id(entry_id: str) -> str:
@@ -170,15 +202,41 @@ def _build_day_statistics(
 
     So the per-5-minute deltas are summed into whole-hour buckets (up to 12
     intervals per hour) before building one ``StatisticData`` point per
-    hour. Bucket boundaries are anchored to round *UTC* hours directly from
-    the absolute epoch-millisecond timestamps the API returns - unlike the
-    naive, timezone-less ``lastReportTime`` wall-clock string elsewhere in
-    this integration, these ``time`` values are genuine Unix timestamps
-    (unambiguous instants), so there is no "which timezone is this naive
-    string in" question to resolve here; UTC-hour buckets are simply
-    always-valid, DST-safe boundaries, and Home Assistant renders the
-    resulting hourly bars in the user's local timezone automatically, so
-    this does not change what hour a user sees energy attributed to.
+    hour.
+
+    BUGFIX - timestamp handling (previously wrong): an earlier version of
+    this function anchored hour buckets to round *UTC* hours directly from
+    the raw ``time`` values, on the assumption that they were genuine Unix
+    timestamps (unambiguous instants). That assumption was wrong, and the
+    bug was visible as backfilled solar production showing up in the
+    middle of the night instead of during daylight.
+
+    What's actually going on, confirmed empirically by comparing backfilled
+    production curves against true sunrise/solar-noon/sunset for the
+    installation's real location (Montpellier, France) on two reference
+    dates:
+
+    - 2026-11-30 (outside any DST window): the raw ``time`` values needed a
+      flat +7h correction to align the production curve with true solar
+      noon (12:33 local).
+    - 2026-09-20 (France on CEST, i.e. UTC+2): the SAME flat +7h correction
+      overshot by ~1 hour - only +6h was needed to align with true solar
+      noon (13:38 local).
+
+    A seasonal, DST-sized (~1h) discrepancy between two dates rules out a
+    simple fixed offset, and the +7h-winter/+6h-summer pattern does not
+    track French/EU DST (which flips on different dates, and by using it
+    the arithmetic doesn't fit - the needed correction would have to be
+    much larger, not exactly 1h different). It matches exactly what you'd
+    get if the portal backend stamps this field using its own naive
+    server-local clock, in US Mountain Time (UTC-7 standard / UTC-6
+    daylight - see ``_PORTAL_NAIVE_TZ``), and that naive reading is then
+    serialized as if it were an epoch timestamp with no timezone attached.
+    ``_portal_instant`` decodes it accordingly instead of assuming UTC, so
+    the correction is automatically right for both standard and daylight
+    time, without any flat/manual offset, and Home Assistant renders the
+    resulting hourly bars in the user's own local timezone exactly as
+    before.
 
     The last (partial) hour of "today" naturally still gets a point - if
     the API truncates today's series to "now", that hour's bucket just has
@@ -214,7 +272,7 @@ def _build_day_statistics(
         # bucket - we have observed the portal's own data be clean in
         # testing, but this costs nothing and catches it if it ever isn't.
         if abs(delta) > MAX_PLAUSIBLE_INTERVAL_KWH:
-            instant = datetime.fromtimestamp(ts_millis / 1000, tz=UTC)
+            instant = _portal_instant(ts_millis)
             _LOGGER.warning(
                 "Dropping implausible %s interval delta %.3f kWh at %s "
                 "(exceeds %.1f kWh/5min sanity bound) - treating as 0 to "
@@ -225,7 +283,7 @@ def _build_day_statistics(
                 MAX_PLAUSIBLE_INTERVAL_KWH,
             )
             continue
-        instant = datetime.fromtimestamp(ts_millis / 1000, tz=UTC)
+        instant = _portal_instant(ts_millis)
         hour_start = instant.replace(minute=0, second=0, microsecond=0)
         hourly_deltas[hour_start] = hourly_deltas.get(hour_start, 0.0) + delta
 
